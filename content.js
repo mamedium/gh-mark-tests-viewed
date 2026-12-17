@@ -7,38 +7,97 @@ const PR_PAGE = /^\/[^/]+\/[^/]+\/pull\/\d+\/(changes|files)/;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const cleanPath = (s) => (s || "").replace(/[‎‏]/g, "").trim();
 
-// Every file on the page, with its path and its "viewed" toggle.
-// Queries re-run on each call because GitHub may re-render the toggle after a click.
+// One click keeps going until the whole page is done, but never longer than this.
+const TIME_LIMIT_MS = 60000;
+
+const NEW_UI_FILE = 'div[id^="diff-"]';
+const NEW_UI_TOGGLE = 'button[aria-label="Viewed"],button[aria-label="Not Viewed"]';
+const isNewUiFile = (d) => /^diff-[0-9a-f]{64}$/.test(d.id);
+
+// Every file on the page that has its "viewed" toggle rendered.
+// toggle() and isViewed() look the file up again on each call, because GitHub
+// re-renders a file after a click and an old element never changes.
 function files() {
   // New "changes" page: one div#diff-<sha256> per file, a button labelled "Viewed" / "Not Viewed".
-  const newUi = [...document.querySelectorAll('div[id^="diff-"]')]
-    .filter((d) => /^diff-[0-9a-f]{64}$/.test(d.id))
-    .map((d) => ({
+  const newUi = [...document.querySelectorAll(NEW_UI_FILE)].filter(isNewUiFile).map((d) => {
+    const toggle = () => document.getElementById(d.id)?.querySelector(NEW_UI_TOGGLE);
+    return {
       path: cleanPath(d.querySelector("h3 code")?.textContent),
-      toggle: () => d.querySelector('button[aria-label="Viewed"],button[aria-label="Not Viewed"]'),
-      isViewed: () => !!d.querySelector('button[aria-label="Viewed"]'),
-    }));
+      toggle,
+      isViewed: () => toggle()?.getAttribute("aria-label") === "Viewed",
+    };
+  });
   // Classic "files" page: .file[data-tagsearch-path] with a reviewed checkbox.
-  const classic = [...document.querySelectorAll(".file[data-tagsearch-path]")].map((f) => ({
-    path: f.getAttribute("data-tagsearch-path"),
-    toggle: () => f.querySelector("input.js-reviewed-checkbox"),
-    isViewed: () => !!f.querySelector("input.js-reviewed-checkbox:checked"),
-  }));
+  const classic = [...document.querySelectorAll(".file[data-tagsearch-path]")].map((f) => {
+    const path = f.getAttribute("data-tagsearch-path");
+    const toggle = () =>
+      document
+        .querySelector(`.file[data-tagsearch-path="${CSS.escape(path)}"]`)
+        ?.querySelector("input.js-reviewed-checkbox");
+    return { path, toggle, isViewed: () => !!toggle()?.checked };
+  });
   return [...newUi, ...classic].filter((f) => f.toggle());
 }
 
-// Clicks each file's toggle one at a time and waits for GitHub to save it,
-// or it drops some. Returns the paths that actually changed.
-async function setViewed(targets, viewed, button, verb) {
+// Files GitHub has drawn a header for but not hydrated yet (no toggle). Long PRs
+// fill these in late, so one quick pass used to miss them.
+const unrendered = () =>
+  [...document.querySelectorAll(NEW_UI_FILE)].filter(
+    (d) => isNewUiFile(d) && d.querySelector("h3 code") && !d.querySelector(NEW_UI_TOGGLE),
+  );
+
+const atBottom = () => innerHeight + scrollY >= document.documentElement.scrollHeight - 2;
+
+// Clicks the toggle of every file `pick` selects until it is `viewed`, in passes:
+// after each pass it brings in files that were not rendered yet (scrolls to them,
+// then to the bottom of the page) and looks again. It stops when a pass finds
+// nothing left and the whole page has been reached, or at TIME_LIMIT_MS.
+// Clicks one file at a time and waits for GitHub to save it, or it drops some.
+async function setViewed(pick, viewed, button, verb) {
+  const start = Date.now();
+  const timeLeft = () => Date.now() - start < TIME_LIMIT_MS;
+  const startY = scrollY;
   const changed = [];
-  for (const f of targets) {
-    f.toggle()?.click();
-    for (let i = 0; i < 30 && f.isViewed() !== viewed; i++) await sleep(100);
-    if (f.isViewed() === viewed) changed.push(f.path);
-    setLabel(button, `${verb} ${changed.length}/${targets.length}...`);
+  const tries = new Map(); // path -> clicks, so a file that never flips cannot loop forever
+  const visited = new Set(); // unrendered files already scrolled to
+  let pass = 0;
+  try {
+    while (timeLeft()) {
+      const targets = files().filter(
+        (f) => pick(f) && f.isViewed() !== viewed && (tries.get(f.path) || 0) < 3,
+      );
+      if (targets.length) {
+        pass++;
+        for (const [i, f] of targets.entries()) {
+          if (!timeLeft()) break;
+          setLabel(button, `${verb} ${changed.length + 1}/${changed.length + targets.length - i}, pass ${pass}...`);
+          tries.set(f.path, (tries.get(f.path) || 0) + 1);
+          f.toggle()?.click();
+          for (let n = 0; n < 30 && f.isViewed() !== viewed; n++) await sleep(100);
+          if (f.isViewed() === viewed) changed.push(f.path);
+        }
+        continue; // clicks collapse files, which can render more: look again
+      }
+      const next = unrendered().find((d) => !visited.has(d.id));
+      if (next) {
+        visited.add(next.id);
+        setLabel(button, `Loading files, pass ${pass + 1}...`);
+        next.scrollIntoView({ block: "center" });
+        for (let n = 0; n < 20 && !next.querySelector(NEW_UI_TOGGLE); n++) await sleep(100);
+        continue;
+      }
+      if (atBottom()) break;
+      setLabel(button, `Loading files, pass ${pass + 1}...`);
+      scrollTo(0, document.documentElement.scrollHeight);
+      await sleep(800);
+    }
+  } finally {
+    scrollTo(0, startY);
   }
-  return changed;
+  return { changed: [...new Set(changed)], timedOut: !timeLeft() };
 }
+
+const timeNote = (r) => (r.timedOut ? " (stopped at 60s, click again)" : "");
 
 // Paths this extension marked, per PR, so Undo touches only those.
 const storeKey = () => `gh-mark-tests-viewed:${location.pathname.match(/^\/[^/]+\/[^/]+\/pull\/\d+/)?.[0]}`;
@@ -71,33 +130,32 @@ async function run(button, fn) {
 
 const markTests = () =>
   run(ui?.mark, async () => {
-    const targets = files().filter((f) => TEST_FILE.test(f.path) && !f.isViewed());
-    if (!targets.length) return "No unviewed test files";
-    const changed = await setViewed(targets, true, ui?.mark, "Marking");
-    saveMarked([...new Set([...loadMarked(), ...changed])]);
-    return `Marked ${changed.length} test files`;
+    const r = await setViewed((f) => TEST_FILE.test(f.path), true, ui?.mark, "Marking");
+    if (!r.changed.length && !r.timedOut) return "No unviewed test files";
+    saveMarked([...new Set([...loadMarked(), ...r.changed])]);
+    return `Marked ${r.changed.length} test files${timeNote(r)}`;
   });
 
 const undoTests = () =>
   run(ui?.undo, async () => {
     const marked = new Set(loadMarked());
-    const targets = files().filter((f) => marked.has(f.path) && f.isViewed());
-    if (!targets.length) {
+    if (!marked.size) return "Nothing to undo";
+    const r = await setViewed((f) => marked.has(f.path), false, ui?.undo, "Undoing");
+    if (!r.timedOut) {
+      // Anything still listed was unviewed by hand or left the PR.
       saveMarked([]);
-      return "Nothing to undo";
+      return r.changed.length ? `Unviewed ${r.changed.length} test files` : "Nothing to undo";
     }
-    const changed = await setViewed(targets, false, ui?.undo, "Undoing");
-    saveMarked([...marked].filter((p) => !changed.includes(p)));
-    return `Unviewed ${changed.length} test files`;
+    saveMarked([...marked].filter((p) => !r.changed.includes(p)));
+    return `Unviewed ${r.changed.length} test files${timeNote(r)}`;
   });
 
 const unviewAll = () =>
   run(ui?.reset, async () => {
-    const targets = files().filter((f) => f.isViewed());
-    if (!targets.length) return "Nothing is viewed";
-    const changed = await setViewed(targets, false, ui?.reset, "Unviewing");
+    const r = await setViewed(() => true, false, ui?.reset, "Unviewing");
+    if (!r.changed.length && !r.timedOut) return "Nothing is viewed";
     saveMarked([]);
-    return `Unviewed ${changed.length} files`;
+    return `Unviewed ${r.changed.length} files${timeNote(r)}`;
   });
 
 // --- On-page buttons, bottom right ---
