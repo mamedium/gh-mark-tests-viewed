@@ -16,6 +16,8 @@ On a PR's Files changed page, three buttons show at the bottom right:
 
 The toolbar icon does the same as **Mark tests viewed**.
 
+Long PRs: GitHub draws some files late, so one click works in passes. It marks what is on the page, scrolls to the files that are not drawn yet, and looks again until a pass finds nothing left (at most 60 seconds). The button shows progress, for example `Marking 12/30, pass 2...`, and your scroll position comes back at the end. Undo and Unview all work the same way.
+
 A file counts as a test file when its path matches any of these:
 
 - `*.test.*` or `*.spec.*` (`.js`, `.jsx`, `.ts`, `.tsx`, `.mjs`, `.cjs`, ...)
@@ -46,6 +48,16 @@ Prefer git? Clone the repo instead of steps 1 and 2:
 ```bash
 git clone https://github.com/mamedium/gh-mark-tests-viewed.git
 ```
+
+### Chrome, from a local clone
+
+1. Open `chrome://extensions`.
+2. Turn on **Developer mode** (top right).
+3. Click **Load unpacked** and pick your clone folder (the one with `manifest.json`).
+4. Optional: pin it from the puzzle icon in the toolbar, and check the shortcuts at `chrome://extensions/shortcuts`.
+5. Refresh any open GitHub PR tabs.
+
+After a `git pull`, click the reload icon on the extension card, then refresh GitHub.
 
 ## Update
 
